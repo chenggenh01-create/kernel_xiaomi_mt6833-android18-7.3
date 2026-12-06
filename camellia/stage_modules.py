@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Select Camellia modules from the current Kbuild module orders."""
+import argparse
+from pathlib import Path
+import subprocess
+
+EXTERNAL_BUILDS = (
+    "kernel_device_modules-6.6",
+    "vendor/mediatek/kernel_modules/gpu",
+    "vendor/mediatek/kernel_modules/connectivity/common",
+    "vendor/mediatek/kernel_modules/connectivity/wlan/adaptor/build/connac1x",
+    "vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m",
+    "vendor/mediatek/kernel_modules/connectivity/bt/mt66xx/wmt",
+    "vendor/mediatek/kernel_modules/connectivity/gps/gps_stp",
+    "vendor/mediatek/kernel_modules/connectivity/fmradio/Build/mt6631_6635",
+)
+
+
+def select_modules(kernel_out, manifest):
+    kernel_out = kernel_out.resolve()
+    by_name = {}
+    for build in (kernel_out, *(kernel_out / name for name in EXTERNAL_BUILDS)):
+        order = build / "modules.order"
+        if not order.is_file():
+            raise ValueError(f"missing current module order: {order}")
+        for line in order.read_text().splitlines():
+            if not line.strip():
+                continue
+            # 7.3 lists composite .o files; older Kbuild listed .ko files.
+            entry = Path(line.strip()).with_suffix(".ko")
+            module = (build / entry).resolve()
+            if not module.is_relative_to(kernel_out):
+                raise ValueError(f"module escapes the build output: {module}")
+            by_name.setdefault(module.name, set()).add(module)
+    selected = []
+    names = [line.strip() for line in manifest.read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    if len(names) != len(set(names)):
+        raise ValueError("duplicate module name in the Camellia manifest")
+    for name in names:
+        if Path(name).name != name or not name.endswith(".ko"):
+            raise ValueError(f"invalid module name: {name}")
+        candidates = by_name.get(name, set())
+        if len(candidates) != 1:
+            raise ValueError(f"{name}: expected one current provider, found "
+                             f"{len(candidates)}: {sorted(map(str, candidates))}")
+        module = candidates.pop()
+        if not module.is_file():
+            raise ValueError(f"module was selected but not built: {module}")
+        selected.append(module)
+    return selected
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernel-out", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--stage", type=Path)
+    parser.add_argument("--strip", type=Path)
+    args = parser.parse_args()
+    if bool(args.stage) != bool(args.strip):
+        parser.error("--stage and --strip must be supplied together")
+    try:
+        modules = select_modules(args.kernel_out, args.manifest)
+        release = (args.kernel_out / "include/config/kernel.release").read_text().strip()
+        for module in modules:
+            vermagic = subprocess.check_output(
+                ["modinfo", "-F", "vermagic", str(module)], text=True).split()
+            if not vermagic or vermagic[0] != release:
+                raise ValueError(f"{module}: vermagic does not match {release}")
+        if args.stage:
+            args.stage.mkdir(parents=True, exist_ok=True)
+            for module in modules:
+                subprocess.run([str(args.strip), "--strip-debug", "-o",
+                                str(args.stage / module.name), str(module)], check=True)
+        print(f"Verified {len(modules)} current Camellia modules")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()
