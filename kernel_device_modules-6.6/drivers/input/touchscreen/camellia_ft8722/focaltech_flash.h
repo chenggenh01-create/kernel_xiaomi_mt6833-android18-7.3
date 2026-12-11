@@ -187,8 +187,6 @@ struct upgrade_setting_nf {
 struct upgrade_module {
 	int id;
 	char vendor_name[MAX_MODULE_VENDOR_NAME_LEN];
-	u8 *fw_file;
-	u32 fw_len;
 };
 
 struct fts_upgrade {

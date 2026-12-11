@@ -6,6 +6,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/module_sections.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
 #include <linux/sysfs.h>
@@ -23,6 +24,34 @@ struct module_sect_attrs {
 	struct attribute_group grp;
 	struct bin_attribute attrs[];
 };
+
+/**
+ * module_section_address - return the address of a loaded ELF section
+ * @mod: module whose lifetime the caller holds
+ * @name: exact ELF section name
+ *
+ * Call from a module notifier or hold a module reference while querying.
+ * Returns zero when section metadata or the requested section is absent.
+ * The address is metadata only: init sections may already have been freed.
+ */
+unsigned long module_section_address(const struct module *mod, const char *name)
+{
+	const struct bin_attribute *const *attr;
+
+	if (!mod || !name || !mod->sect_attrs)
+		return 0;
+
+	attr = mod->sect_attrs->grp.bin_attrs;
+	if (!attr)
+		return 0;
+
+	for (; *attr; attr++)
+		if (!strcmp((*attr)->attr.name, name))
+			return (unsigned long)(*attr)->private;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(module_section_address);
 
 #define MODULE_SECT_READ_SIZE (3 /* "0x", "\n" */ + (BITS_PER_LONG / 4))
 static ssize_t module_sect_read(struct file *file, struct kobject *kobj,

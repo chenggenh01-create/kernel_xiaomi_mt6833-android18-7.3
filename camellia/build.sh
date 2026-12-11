@@ -1,5 +1,11 @@
 #!/bin/bash
 TC="${CLANG_BIN:?set CLANG_BIN to the bin/ of a compatible clang toolchain (android18-7.3 uses r596125)}"
+TC="$(cd "$TC" 2>/dev/null && pwd)" || { echo "CLANG_BIN must name an existing toolchain directory" >&2; exit 1; }
+for tool in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-strip; do
+    tool_path="$TC/$tool"
+    [ -x "$tool_path" ] || { echo "missing executable tool: $tool_path" >&2; exit 1; }
+done
+"$TC/clang" --version >/dev/null 2>&1 || { echo "cannot execute clang: $TC/clang" >&2; exit 1; }
 export PATH="$TC:$PATH"
 JOBS="${JOBS:-$(nproc)}"
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "JOBS must be a positive integer" >&2; exit 1; }
@@ -7,6 +13,12 @@ R="$(cd "$(dirname "$0")/.." && pwd)"
 K=$R; DM=$R/kernel_device_modules-6.6
 O="${OUT:-$R/out}/kernel"
 A=(-C "$K" O="$O" ARCH=arm64 LLVM=1 LLVM_IAS=1 KCONFIG_EXT_PREFIX="kernel_device_modules-6.6/")
+if [ "${1:-}" = mtk-only ]; then
+    for file in .config Module.symvers include/config/auto.conf include/generated/autoconf.h include/config/kernel.release; do
+        [ -s "$O/$file" ] || { echo "mtk-only requires $O/$file; run the full build first" >&2; exit 1; }
+    done
+    [ -x "$O/scripts/mod/modpost" ] || { echo "mtk-only requires $O/scripts/mod/modpost; run the full build first" >&2; exit 1; }
+fi
 if [ "$1" != mtk-only ]; then
 mkdir -p "$O"; : > "$O/.config"
 ( cd "$O" && make "${A[@]}" gki_defconfig > config.log 2>&1 && \
@@ -29,8 +41,12 @@ make "${A[@]}" olddefconfig >> "$O/config.log" 2>&1 || exit $?
 make "${A[@]}" olddefconfig >> "$O/config.log" 2>&1 || exit $?
 fi
 start=$(date +%s)
-[ "$1" = mtk-only ] || make "${A[@]}" -k -j"$JOBS" Image modules > "$O/build-kernel.log" 2>&1; kernel_rc=$?; echo "kernel exit $kernel_rc" >> "$O/build-kernel.log"
-if [ "${1:-}" != mtk-only ] && [ "$kernel_rc" != 0 ]; then tail -40 "$O/build-kernel.log" >&2; exit "$kernel_rc"; fi
+if [ "${1:-}" != mtk-only ]; then
+    make "${A[@]}" -k -j"$JOBS" Image modules > "$O/build-kernel.log" 2>&1
+    kernel_rc=$?
+    echo "kernel exit $kernel_rc" >> "$O/build-kernel.log"
+    if [ "$kernel_rc" != 0 ]; then tail -40 "$O/build-kernel.log" >&2; exit "$kernel_rc"; fi
+fi
 REL=kernel_device_modules-6.6
 mkdir -p "$O/$REL" "$O/vendor"
 for d in "$REL" vendor; do [ -L "$O/../$d" ] || ln -s "kernel/$d" "$O/../$d"; done

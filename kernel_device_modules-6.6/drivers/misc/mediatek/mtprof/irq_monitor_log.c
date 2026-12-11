@@ -91,12 +91,20 @@ void irq_log_dump(unsigned int out, u64 start, u64 end)
 
 void irq_log_exit(void)
 {
+	struct irq_log_data *data;
 	int cpu;
 
-	for_each_possible_cpu(cpu)
-		kfree(per_cpu_ptr(irq_log_data->entry, cpu));
+	if (!irq_log_data)
+		return;
+
+	for_each_possible_cpu(cpu) {
+		data = per_cpu_ptr(irq_log_data, cpu);
+		kfree(data->entry);
+		data->entry = NULL;
+	}
 
 	free_percpu(irq_log_data);
+	irq_log_data = NULL;
 }
 
 int irq_log_init(void)

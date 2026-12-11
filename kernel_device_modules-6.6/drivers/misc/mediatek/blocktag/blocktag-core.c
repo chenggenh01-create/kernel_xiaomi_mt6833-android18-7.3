@@ -13,7 +13,8 @@
 #endif
 #define pr_fmt(fmt) "[blocktag][core]" fmt
 
-#include <linux/memblock.h>
+#include <linux/io.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
@@ -1094,7 +1095,8 @@ static void mtk_btag_init_memory(void)
 	phys_addr_t start, end;
 
 	dram_start_addr = start = 0;
-	dram_end_addr = end = memblock_end_of_DRAM();
+	/* high_memory retains the DRAM end after memblock init is freed. */
+	dram_end_addr = end = virt_to_phys((char *)high_memory - 1) + 1;
 	mtk_btag_system_dram_size = (unsigned long long)(end - start);
 	pr_debug("dram: %pa - %pa, size: 0x%llx\n", &start, &end,
 		 (unsigned long long)(end - start));

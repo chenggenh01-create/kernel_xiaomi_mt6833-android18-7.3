@@ -1557,7 +1557,9 @@ static int usleep_range_state_pre(struct kprobe *p, struct pt_regs *regs)
 		spin_lock_irqsave(&usleep_range_lock, flags);
 		usleep_range_count++;
 		temp_count = usleep_range_count % USLEEP_RANGE_HIS_ARRAY_SIZE;
-		usleep_range_history[temp_count].timer_caller_ip = ((unsigned long)__builtin_return_address(8));
+		/* Read the probed function caller from its saved LR, not our kprobe stack. */
+		usleep_range_history[temp_count].timer_caller_ip =
+			ptrauth_strip_kernel_insn_pac(regs->regs[30]);
 		usleep_range_history[temp_count].last_time = sched_clock();
 		usleep_range_history[temp_count].caller_cpu = smp_processor_id();
 		strscpy(usleep_range_history[temp_count].comm, current->comm, TASK_COMM_LEN);
@@ -1574,7 +1576,8 @@ static int hrtimer_expire_entry_pre(struct kprobe *p, struct pt_regs *regs)
 	int i;
 
 	struct hrtimer *hrtimer_t = (struct hrtimer *)regs->regs[2];
-	ktime_t *now_t = (ktime_t *)regs->regs[3];
+	/* __run_hrtimer() passes ktime_t now by value in x3. */
+	ktime_t now = (ktime_t)regs->regs[3];
 
 	spin_lock_irqsave(&hrtimer_lock, flags);
 
@@ -1601,7 +1604,7 @@ static int hrtimer_expire_entry_pre(struct kprobe *p, struct pt_regs *regs)
 				burst_hrtimer_history[temp_count].timer_caller_ip = (unsigned long)hrtimer_t->function;
 				burst_hrtimer_history[temp_count].last_time = cpu_counts[i].last_time;
 				burst_hrtimer_history[temp_count].start_time = cpu_counts[i].start_time;
-				burst_hrtimer_history[temp_count].now = *now_t;
+				burst_hrtimer_history[temp_count].now = now;
 				burst_hrtimer_history[temp_count].caller_cpu = smp_processor_id();
 				burst_hrtimer_history[temp_count].count = cpu_counts[i].count;
 				strscpy(burst_hrtimer_history[temp_count].comm, current->comm, TASK_COMM_LEN);

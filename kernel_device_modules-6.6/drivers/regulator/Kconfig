@@ -171,7 +171,7 @@ config REGULATOR_MT6681
 
 config DEVICE_MODULES_REGULATOR_MTK_DVFSRC
 	tristate "MediaTek DVFSRC regulator driver"
-	depends on MTK_DVFSRC
+	depends on DEVICE_MODULES_MTK_DVFSRC
 	help
 	  Say y here to control regulator by DVFSRC (dynamic voltage
 	  and frequency scaling resource collector).

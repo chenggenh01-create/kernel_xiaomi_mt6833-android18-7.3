@@ -4,6 +4,7 @@
  */
 
 #include <linux/bug.h>
+#include <linux/buildid.h>
 #include <linux/compiler.h>
 #include <linux/elf.h>
 #include <linux/highmem.h>
@@ -11,6 +12,7 @@
 #include <linux/kdebug.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/module_sections.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
 #include <linux/of_reserved_mem.h>
@@ -43,23 +45,6 @@ static struct mrdump_mini_elf_header *mrdump_mini_ehdr;
 
 
 #ifdef CONFIG_MODULES
-struct module_sect_attr {
-	struct bin_attribute battr;
-	unsigned long address;
-};
-
-struct module_sect_attrs {
-	struct attribute_group grp;
-	unsigned int nsections;
-	struct module_sect_attr attrs[];
-};
-
-struct module_notes_attrs {
-	struct kobject *dir;
-	unsigned int notes;
-	struct bin_attribute attrs[];
-};
-
 #define MAX_KO_NAME_LEN 40
 #define MAX_KO_NUM 800
 #define LEN_BUILD_ID 20
@@ -86,56 +71,28 @@ static spinlock_t kolist_lock;
 
 static void fill_ko_list(unsigned int idx, struct module *mod)
 {
-	unsigned long text_addr = 0;
-	unsigned long init_addr = 0;
-	const void *build_id;
-	struct elf_note *note;
-	int i, search_nm, build_id_sz = 0;
+	struct ko_info *info;
+	const unsigned char *build_id;
+	unsigned long text_addr;
 
+	BUILD_BUG_ON(LEN_BUILD_ID != BUILD_ID_SIZE_MAX);
 	if (idx >= MAX_KO_NUM)
 		return;
 
-	if (mod->sect_attrs == NULL)
+	info = &ko_info_list[idx];
+	memset(info, 0, sizeof(*info));
+	text_addr = module_section_address(mod, ".text");
+	if (!text_addr)
 		return;
 
-	search_nm = 2;
-	for (i = 0; i < mod->sect_attrs->nsections; i++) {
-		if (!strcmp(mod->sect_attrs->attrs[i].battr.attr.name,
-			    ".text")) {
-			text_addr = mod->sect_attrs->attrs[i].address;
-			search_nm--;
-		} else if (!strcmp(mod->sect_attrs->attrs[i].battr.attr.name,
-				   ".init.text")) {
-			init_addr = mod->sect_attrs->attrs[i].address;
-			search_nm--;
-		}
-		if (!search_nm)
-			break;
-	}
-
-	for (i = 0; i < mod->notes_attrs->notes; i++) {
-		if (!strcmp(mod->notes_attrs->attrs[i].attr.name,
-			    ".note.gnu.build-id")) {
-			note = mod->notes_attrs->attrs[i].private;
-			build_id = (void *)round_up(((unsigned long)(note + 1)
-						     + note->n_namesz), 4);
-			build_id_sz = note->n_descsz;
-			break;
-		}
-	}
-
-	if (snprintf(ko_info_list[idx].name,
-		    MAX_KO_NAME_LEN, "%s", mod->name) > 0) {
-		ko_info_list[idx].text_addr = text_addr;
-		ko_info_list[idx].init_text_addr = init_addr;
-		ko_info_list[idx].core_size = mod->mem[MOD_TEXT].size;
-		ko_info_list[idx].init_size = mod->mem[MOD_INIT_TEXT].size;
-		if (build_id_sz && build_id_sz <= LEN_BUILD_ID)
-			memcpy(ko_info_list[idx].build_id, build_id,
-					build_id_sz);
-	} else {
-		memset(&ko_info_list[i], 0, sizeof(struct ko_info));
-	}
+	strscpy(info->name, mod->name, sizeof(info->name));
+	info->text_addr = text_addr;
+	info->init_text_addr = module_section_address(mod, ".init.text");
+	info->core_size = mod->mem[MOD_TEXT].size;
+	info->init_size = mod->mem[MOD_INIT_TEXT].size;
+	build_id = module_buildid(mod);
+	if (build_id)
+		memcpy(info->build_id, build_id, sizeof(info->build_id));
 }
 
 void load_ko_addr_list(struct module *module)
@@ -201,8 +158,9 @@ void init_ko_addr_list_late(void)
 		return;
 	}
 
+	rcu_read_lock();
 	list_for_each_entry_rcu(mod, p_modules, list) {
-		if (mod->state == MODULE_STATE_UNFORMED)
+		if (READ_ONCE(mod->state) != MODULE_STATE_LIVE)
 			continue;
 		if (!start) {
 			/* only update the early KOs */
@@ -210,8 +168,13 @@ void init_ko_addr_list_late(void)
 				start = 1;
 			continue;
 		}
-		load_ko_addr_list(mod);
+		/* RCU alone does not keep module sysfs metadata alive. */
+		if (try_module_get(mod)) {
+			load_ko_addr_list(mod);
+			module_put(mod);
+		}
 	}
+	rcu_read_unlock();
 }
 #endif
 

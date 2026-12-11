@@ -1,5 +1,6 @@
 config MTK_UARTHUB
 	tristate "MediaTek UARTHUB Driver"
+	depends on DEVICE_MODULES_SERIAL_8250_MT6577
 	help
 	  MTK UARTHUB driver for 3 pin reduction
 	  the first is apmcu bt host interface

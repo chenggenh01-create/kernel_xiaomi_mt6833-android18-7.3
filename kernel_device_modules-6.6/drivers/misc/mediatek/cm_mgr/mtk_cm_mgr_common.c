@@ -37,10 +37,10 @@
 
 #include "mtk_disp_notify.h"
 
-#if IS_ENABLED(CONFIG_MTK_DVFSRC)
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_DVFSRC)
 #include <dvfsrc-exp.h>
 #include <linux/soc/mediatek/mtk_dvfsrc.h>
-#endif /* CONFIG_MTK_DVFSRC */
+#endif /* CONFIG_DEVICE_MODULES_MTK_DVFSRC */
 
 #include <linux/kallsyms.h>
 #include <linux/tracepoint.h>

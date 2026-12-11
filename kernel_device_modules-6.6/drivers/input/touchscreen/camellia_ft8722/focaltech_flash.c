@@ -40,7 +40,6 @@
 /*****************************************************************************
 * Private constant and macro definitions using #define
 *****************************************************************************/
-#define FTS_FW_REQUEST_SUPPORT					  1
 /* Example: focaltech_ts_fw_tianma.bin */
 #define FTS_FW_NAME_PREX_WITH_REQUEST			   "focaltech_ts_fw_"
 #define FTS_READ_BOOT_ID_TIMEOUT					3
@@ -57,22 +56,13 @@ static struct proc_dir_entry *FTS_proc_tp_info_entry;
 /*****************************************************************************
 * Global variable or extern global variabls/functions
 *****************************************************************************/
-u8 fw_file[] = {
-#include FTS_UPGRADE_FW_FILE
-};
+/* Camellia firmware is supplied in the ramdisk and /vendor/firmware. */
+MODULE_FIRMWARE("focaltech_ts_fw_tianma.bin");
 
-u8 fw_file2[] = {
-#include FTS_UPGRADE_FW2_FILE
-};
-
-u8 fw_file3[] = {
-#include FTS_UPGRADE_FW3_FILE
-};
-
-struct upgrade_module module_list[] = {
-	{FTS_MODULE_ID, FTS_MODULE_NAME, fw_file, sizeof(fw_file)},
-	{FTS_MODULE2_ID, FTS_MODULE2_NAME, fw_file2, sizeof(fw_file2)},
-	{FTS_MODULE3_ID, FTS_MODULE3_NAME, fw_file3, sizeof(fw_file3)},
+static struct upgrade_module module_list[] = {
+	{FTS_MODULE_ID, FTS_MODULE_NAME},
+	{FTS_MODULE2_ID, FTS_MODULE2_NAME},
+	{FTS_MODULE3_ID, FTS_MODULE3_NAME},
 };
 
 struct upgrade_setting_nf upgrade_setting_list[] = {
@@ -875,7 +865,7 @@ static int fts_fw_resume(bool need_reset, enum FW_TYPE fw_type)
 	struct fts_upgrade *upg = fwupgrade;
 	const struct firmware *fw = NULL;
 	char fwname[FILE_NAME_LENGTH] = { 0 };
-	bool get_fw_i_flag = true;
+	bool use_cached_fw = true;
 	const u8 *fw_buf = NULL;
 	u8 detach_flag = 0;
 	u32 fwlen = 0;
@@ -892,23 +882,21 @@ static int fts_fw_resume(bool need_reset, enum FW_TYPE fw_type)
 		return -EINVAL;
 	}
 
-	if (FTS_FW_REQUEST_SUPPORT) {
-		snprintf(fwname, FILE_NAME_LENGTH, "%s%s.bin", \
-				 FTS_FW_NAME_PREX_WITH_REQUEST, upg->module_info->vendor_name);
-		ret = request_firmware(&fw, fwname, upg->ts_data->dev);
-		if (ret == 0) {
-			FTS_INFO("firmware(%s) request successfully", fwname);
-			fw_buf = fw->data;
-			fwlen = fw->size;
-			get_fw_i_flag = false;
-		} else {
-			FTS_ERROR("%s:firmware(%s) request fail,ret=%d\n",
-					  __func__, fwname, ret);
-		}
+	snprintf(fwname, FILE_NAME_LENGTH, "%s%s.bin", \
+			 FTS_FW_NAME_PREX_WITH_REQUEST, upg->module_info->vendor_name);
+	ret = request_firmware(&fw, fwname, upg->ts_data->dev);
+	if (ret == 0) {
+		FTS_INFO("firmware(%s) request successfully", fwname);
+		fw_buf = fw->data;
+		fwlen = fw->size;
+		use_cached_fw = false;
+	} else {
+		FTS_ERROR("%s:firmware(%s) request fail,ret=%d\n",
+				  __func__, fwname, ret);
 	}
 
-	if (get_fw_i_flag) {
-		FTS_INFO("download fw from bootimage");
+	if (use_cached_fw) {
+		FTS_INFO("download fw from cached firmware");
 		fw_buf = upg->fw;
 		fwlen = upg->fw_length;
 	}
@@ -935,12 +923,8 @@ static int fts_fw_resume(bool need_reset, enum FW_TYPE fw_type)
 	FTS_INFO("read reg0xB4:0x%02x[AA-normal/66-gesture]", detach_flag);
 
 _release_firmware:
-	if (FTS_FW_REQUEST_SUPPORT) {
-		if (fw != NULL) {
-			release_firmware(fw);
-			fw = NULL;
-		}
-	}
+	if (fw != NULL)
+		release_firmware(fw);
 
 	return ret;
 }
@@ -1090,37 +1074,11 @@ static int fts_get_fw_file_via_request_firmware(struct fts_upgrade *upg)
 	return ret;
 }
 
-static int fts_get_fw_file_via_i(struct fts_upgrade *upg)
-{
-	upg->fw = upg->module_info->fw_file;
-	upg->fw_length = upg->module_info->fw_len;
-	upg->fw_from_request = 0;
-
-	return 0;
-}
-
-/*****************************************************************************
- *  Name: fts_fwupg_get_fw_file
- *  Brief: get fw image/file,
- *		 If support muitl modules, please set FTS_GET_MODULE_NUM, and FTS_-
- *		 MODULE_ID/FTS_MODULE_NAME;
- *		 If get fw via .i file, please set FTS_FW_REQUEST_SUPPORT=0, and F-
- *		 TS_MODULE_ID; will use module id to distingwish different modules;
- *		 If get fw via reques_firmware(), please set FTS_FW_REQUEST_SUPPORT
- *		 =1, and FTS_MODULE_NAME; fw file name will be composed of "focalt-
- *		 ech_ts_fw_" & FTS_VENDOR_NAME;
- *
- *		 If have flash, module_id=vendor_id, If non-flash,module_id need
- *		 transfer from LCD driver(gpio or lcm_id or ...);
- *  Input:
- *  Output:
- *  Return: return 0 if success, otherwise return error code
- *****************************************************************************/
+/* Load the selected module firmware before downloading to the flashless IC. */
 static int fts_fwupg_get_fw_file(struct fts_upgrade *upg)
 {
-	int ret = 0;
+	int ret;
 	int i;
-	bool get_fw_i_flag = false;
 
 	FTS_DEBUG("get upgrade fw file");
 	if (!upg || !upg->ts_data) {
@@ -1134,24 +1092,15 @@ static int fts_fwupg_get_fw_file(struct fts_upgrade *upg)
 		return ret;
 	}
 
-	if (FTS_FW_REQUEST_SUPPORT) {
-		msleep(500);
-		for (i = 0; i < FTS_FW_REQUEST_RETRIES; i++) {
-			ret = fts_get_fw_file_via_request_firmware(upg);
-			if (ret != -ENOENT)
-				break;
-			msleep(1000);
-		}
-		if (ret != 0) {
-			get_fw_i_flag = true;
-		}
-	} else {
-		get_fw_i_flag = true;
+	msleep(500);
+	for (i = 0; i < FTS_FW_REQUEST_RETRIES; i++) {
+		ret = fts_get_fw_file_via_request_firmware(upg);
+		if (ret != -ENOENT)
+			break;
+		msleep(1000);
 	}
-
-	if (get_fw_i_flag) {
-		ret = fts_get_fw_file_via_i(upg);
-	}
+	if (ret < 0)
+		return ret;
 
 	FTS_INFO("upgrade fw file len:%d", upg->fw_length);
 	if (upg->fw_length < FTS_MIN_LEN) {
@@ -1159,7 +1108,7 @@ static int fts_fwupg_get_fw_file(struct fts_upgrade *upg)
 		return -ENODATA;
 	}
 
-	return ret;
+	return 0;
 }
 
 static void fts_fwupg_work(struct work_struct *work)

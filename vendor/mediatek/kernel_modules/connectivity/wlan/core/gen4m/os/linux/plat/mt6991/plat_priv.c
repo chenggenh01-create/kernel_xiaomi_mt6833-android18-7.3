@@ -500,10 +500,10 @@ void kalSetDramBoost(struct ADAPTER *prAdapter, int32_t iLv)
 			return;
 		}
 
-#if IS_ENABLED(CONFIG_MTK_DVFSRC)
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_DVFSRC)
 		for (i = 0; i < OPP_BW_MAX_NUM; i++)
 			peak_bw[i] = dvfsrc_get_required_opp_peak_bw(node, i);
-#endif /* CONFIG_MTK_DVFSRC */
+#endif /* CONFIG_DEVICE_MODULES_MTK_DVFSRC */
 #endif /* CONFIG_OF */
 	}
 

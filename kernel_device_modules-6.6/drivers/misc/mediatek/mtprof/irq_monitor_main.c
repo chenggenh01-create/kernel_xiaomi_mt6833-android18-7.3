@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/module.h>
+#include <linux/nmi.h>
 #include <linux/of.h>
 #include <linux/rcutree.h>
 #include <linux/proc_fs.h>
@@ -681,8 +682,11 @@ static struct kretprobe kp[] = {
 	{.kp.symbol_name = "perf_duration_warn"},
 	/* for _deferred */
 	{.kp.symbol_name = "wake_up_klogd_work_func"},
-	/* sysrq l */
+#if IS_ENABLED(CONFIG_SMP) && IS_ENABLED(CONFIG_MAGIC_SYSRQ) && \
+	!defined(arch_trigger_cpumask_backtrace)
+	/* Only architectures without native backtraces use this sysrq fallback. */
 	{.kp.symbol_name = "showacpu"},
+#endif
 	/* for self test */
 	{.kp.symbol_name = "irq_mon_irq_work2"},
 };
@@ -729,7 +733,8 @@ int irq_mon_kprobes_init(void)
 		kp[i].maxactive = 20;
 		ret = register_kretprobe(&kp[i]);
 		if (ret) {
-			pr_info("register_kprobe failed, returned %d\n", ret);
+			pr_info("register_kretprobe %s failed, returned %d\n",
+				kp[i].kp.symbol_name, ret);
 			while (i-- > 0)
 				unregister_kretprobe(&kp[i]);
 			return ret;
@@ -1240,60 +1245,83 @@ static void irq_mon_proc_init(void)
 	mt_irq_monitor_test_init(dir);
 }
 
+static int irq_mon_tracepoint_exit(void);
+
+static void irq_mon_free_stats(void)
+{
+	free_percpu(irq_pi_stat);
+	free_percpu(preempt_pi_stat);
+	free_percpu(irq_handler_tracer.stat);
+	free_percpu(softirq_tracer.stat);
+	free_percpu(ipi_tracer.stat);
+	free_percpu(hrtimer_expire_tracer.stat);
+}
+
 static int __init irq_monitor_init(void)
 {
-	int ret = 0;
+	int ret = -ENOMEM;
 
 	irq_pi_stat = alloc_percpu(struct preemptirq_stat);
 	if (!irq_pi_stat) {
 		pr_info("Failed to alloc irq_pi_stat\n");
-		return -ENOMEM;
+		goto err_stats;
 	}
 	preempt_pi_stat = alloc_percpu(struct preemptirq_stat);
 	if (!preempt_pi_stat) {
 		pr_info("Failed to alloc preempt_pi_stat\n");
-		return -ENOMEM;
+		goto err_stats;
 	}
 	irq_handler_tracer.stat = alloc_percpu(struct trace_stat);
 	if (!irq_handler_tracer.stat) {
 		pr_info("Failed to alloc irq_handler_tracer stat\n");
-		return -ENOMEM;
+		goto err_stats;
 	}
 	softirq_tracer.stat = alloc_percpu(struct trace_stat);
 	if (!softirq_tracer.stat) {
 		pr_info("Failed to alloc softirq_tracer stat\n");
-		return -ENOMEM;
+		goto err_stats;
 	}
 	ipi_tracer.stat = alloc_percpu(struct trace_stat);
 	if (!ipi_tracer.stat) {
 		pr_info("Failed to alloc ipi_tracer stat\n");
-		return -ENOMEM;
+		goto err_stats;
 	}
 	hrtimer_expire_tracer.stat = alloc_percpu(struct trace_stat);
 	if (!hrtimer_expire_tracer.stat) {
 		pr_info("Failed to alloc hrtimer_expire_tracer stat\n");
-		return -ENOMEM;
+		goto err_stats;
 	}
 
 	pr_info("irq monitor init start!!\n");
 	ret = irq_log_init();
 	if (ret)
-		return ret;
+		goto err_stats;
 	ret = irq_mon_kprobes_init();
 	if (ret)
-		return ret;
+		goto err_log;
 	ret = irq_mon_tracepoint_init();
 	if (ret)
-		return ret;
+		goto err_kprobes;
 	ret = irq_count_tracer_init();
 	if (ret)
-		return ret;
+		goto err_count_tracer;
 	irq_mon_proc_init();
 	kwdt_regist_irq_info(mt_aee_dump_irq_info);
 #if IS_ENABLED(CONFIG_MTK_FTRACE_DEFAULT_ENABLE)
 	trace_set_clr_event(NULL, "irq_mon_msg", 1);
 #endif
 	return 0;
+
+err_count_tracer:
+	irq_count_tracer_exit();
+err_kprobes:
+	irq_mon_tracepoint_exit();
+	irq_mon_kprobes_exit();
+err_log:
+	irq_log_exit();
+err_stats:
+	irq_mon_free_stats();
+	return ret;
 }
 
 /* exit */
@@ -1323,12 +1351,7 @@ static void __exit irq_monitor_exit(void)
 	irq_mon_kprobes_exit();
 	irq_log_exit();
 
-	free_percpu(irq_pi_stat);
-	free_percpu(preempt_pi_stat);
-	free_percpu(irq_handler_tracer.stat);
-	free_percpu(softirq_tracer.stat);
-	free_percpu(ipi_tracer.stat);
-	free_percpu(hrtimer_expire_tracer.stat);
+	irq_mon_free_stats();
 }
 
 MODULE_DESCRIPTION("MEDIATEK IRQ MONITOR");

@@ -438,7 +438,8 @@ static int cmd_hist_get_entry(void)
 	spin_unlock_irqrestore(&cmd_hist_lock, flags);
 
 	/* Initialize common fields */
-	cmd_hist[ptr].cpu = smp_processor_id();
+	/* Diagnostic snapshot; no CPU-local state is accessed. */
+	cmd_hist[ptr].cpu = raw_smp_processor_id();
 	cmd_hist[ptr].duration = 0;
 	cmd_hist[ptr].pid = current->pid;
 	cmd_hist[ptr].time = local_clock();

@@ -2119,5 +2119,6 @@ static void __exit thermal_monitor_exit(void)
 module_init(thermal_monitor_init);
 module_exit(thermal_monitor_exit);
 
+MODULE_IMPORT_NS("IIO_CONSUMER");
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("MediaTek Inc.");

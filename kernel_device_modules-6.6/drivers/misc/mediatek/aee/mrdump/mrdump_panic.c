@@ -3,6 +3,7 @@
  * Copyright (C) 2015 MediaTek Inc.
  */
 
+#include <asm/kaslr.h>
 #include <linux/delay.h>
 #include <linux/of.h>
 #include <linux/io.h>
@@ -60,7 +61,7 @@ static void aee_exception_reboot(int reboot_reason)
 #if defined(CONFIG_RANDOMIZE_BASE) && defined(CONFIG_ARM64)
 static inline void show_kaslr(void)
 {
-	u64 const kaslr_off = kaslr_offset();
+	u64 const kaslr_off = arm64_get_kaslr_offset();
 
 	pr_notice("Kernel Offset: 0x%llx from 0x%lx\n",
 			kaslr_off, KIMAGE_VADDR);

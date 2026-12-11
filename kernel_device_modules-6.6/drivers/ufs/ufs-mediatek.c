@@ -1146,6 +1146,8 @@ static void ufs_mtk_get_controller_version(struct ufs_hba *hba)
 
 static u32 ufs_mtk_get_ufs_hci_version(struct ufs_hba *hba)
 {
+	dev_info(hba->dev, "bootdiag: caps parsed cap=%#x quirks=%#x lsdb=%d mcq=%d\n",
+		 hba->capabilities, hba->quirks, hba->lsdb_sup, hba->mcq_sup);
 	return hba->ufs_version;
 }
 
@@ -1714,6 +1716,12 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 
 	ufs_mtk_get_hw_ip_version(hba);
 
+	/* Legacy non-MCQ IP predates the standardized LSDB capability bit. */
+	if (host->legacy_ip_ver && !ufs_host_mcq_support(hba)) {
+		hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
+		dev_info(hba->dev, "legacy single-doorbell capability quirk enabled\n");
+	}
+
 #if IS_ENABLED(CONFIG_MTK_UFS_DEBUG_BUILD)
 	ufs_mtk_check_bus_init(host->ip_ver);
 #endif
@@ -1728,8 +1736,8 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	host->ufs_wake_lock = wakeup_source_register(NULL, "ufs_wake_lock");
 
 #ifdef CONFIG_PM_SLEEP
-	hrtimer_setup(&host->rq_timer, NULL, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	host->rq_timer.function = rq_timer_fn;
+	hrtimer_setup(&host->rq_timer, rq_timer_fn,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 #endif
 
 	if (host->caps & UFS_MTK_CAP_DISABLE_MCQ || !ufs_host_mcq_support(hba))
@@ -1739,10 +1747,14 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 
 
 	ufs_mtk_rpmb_init(hba);
+	dev_info(hba->dev, "bootdiag: rpmb init returned\n");
 	ufs_mb_init(hba);
+	dev_info(hba->dev, "bootdiag: mbrain init returned\n");
 
 	host->cpuhp_state = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN, "ufs:online",
 					ufs_mtk_cpu_online_notify, ufs_mtk_cpu_offline_notify);
+	dev_info(hba->dev, "bootdiag: variant init complete, cpuhp=%d\n",
+		 host->cpuhp_state);
 	if (host->cpuhp_state < 0)
 		dev_err(hba->dev, "Setup cpu hotplug state failed, ret: %d\n", host->cpuhp_state);
 
@@ -2049,10 +2061,13 @@ static int ufs_mtk_device_reset(struct ufs_hba *hba)
 {
 	struct arm_smccc_res res;
 
+	dev_info(hba->dev, "bootdiag: reset begin, assert SMC\n");
 	ufs_mtk_device_reset_ctrl(0, res);
+	dev_info(hba->dev, "bootdiag: assert SMC returned %#lx, stopping HBA\n", res.a0);
 
 	/* disable hba in middle of device reset */
 	ufshcd_hba_stop(hba);
+	dev_info(hba->dev, "bootdiag: HBA stopped\n");
 
 	/*
 	 * The reset signal is active low. UFS devices shall detect
@@ -2063,7 +2078,9 @@ static int ufs_mtk_device_reset(struct ufs_hba *hba)
 	 */
 	usleep_range(10, 15);
 
+	dev_info(hba->dev, "bootdiag: release reset SMC\n");
 	ufs_mtk_device_reset_ctrl(1, res);
+	dev_info(hba->dev, "bootdiag: release SMC returned %#lx\n", res.a0);
 
 	/* Some devices may need time to respond to rst_n */
 	usleep_range(10000, 15000);

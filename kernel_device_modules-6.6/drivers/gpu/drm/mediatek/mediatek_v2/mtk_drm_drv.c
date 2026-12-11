@@ -10365,6 +10365,7 @@ static long mtk_drm_unlocked_ioctl(struct file *filp, unsigned int cmd,
 
 static const struct file_operations mtk_drm_fops = {
 	.owner = THIS_MODULE,
+	.fop_flags = FOP_UNSIGNED_OFFSET,
 	.open = drm_open,
 	.release = drm_release,
 	.unlocked_ioctl = mtk_drm_unlocked_ioctl,

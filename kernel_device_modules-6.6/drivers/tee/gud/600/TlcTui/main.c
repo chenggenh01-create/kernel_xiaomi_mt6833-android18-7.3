@@ -265,5 +265,6 @@ module_init(tlc_tui_init);
 module_exit(tlc_tui_exit);
 
 MODULE_AUTHOR("Trustonic Limited");
+MODULE_IMPORT_NS("DMA_BUF_HEAP");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Kinibi TUI");

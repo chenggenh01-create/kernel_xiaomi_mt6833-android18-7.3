@@ -14,7 +14,7 @@
 #include <linux/slab.h>
 #include <linux/sizes.h>
 #include <linux/stdarg.h>
-#include <linux/percpu-defs.h>
+#include <linux/percpu.h>
 #include <linux/printk.h>
 #include <mt-plat/mrdump.h>
 #include "hangdet.h"
@@ -69,12 +69,20 @@ void timer_list_debug_exit(void)
 	timer_list_info = NULL;
 }
 
+/* This unarmed timer is only used to locate the local hrtimer base. */
+static enum hrtimer_restart debug_timer_noop(struct hrtimer *timer)
+{
+	return HRTIMER_NORESTART;
+}
+
 void percpu_debug_timer_init(void)
 {
-	struct hrtimer *hrtimer = this_cpu_ptr(&debug_hrtimer);
+	struct hrtimer *hrtimer = get_cpu_ptr(&debug_hrtimer);
 
-	hrtimer_setup(hrtimer, NULL, CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED_HARD);
-	per_cpu(debug_hrtimer_ready, smp_processor_id()) = 1;
+	hrtimer_setup(hrtimer, debug_timer_noop,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED_HARD);
+	this_cpu_write(debug_hrtimer_ready, 1);
+	put_cpu_ptr(&debug_hrtimer);
 }
 
 #define SEQ_printf_timer(m, x...) { log_timer_list_info(m, x); }

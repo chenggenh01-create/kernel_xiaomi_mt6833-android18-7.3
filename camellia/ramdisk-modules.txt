@@ -215,6 +215,7 @@ musb_main.ko
 nanohub.ko
 nvmem-mt635x-efuse.ko
 nvmem_mtk-devinfo.ko
+page_pool.ko
 panel-ft8722-tianma-fhdp-dsi-vdo-90hz.ko
 panel-nt36672c-tianma-fhdp-dsi-vdo-90hz.ko
 panel-nt36672c-truly-fhdp-dsi-vdo-90hz.ko

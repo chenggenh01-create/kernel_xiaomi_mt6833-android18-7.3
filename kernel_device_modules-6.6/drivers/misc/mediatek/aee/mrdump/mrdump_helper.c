@@ -34,25 +34,17 @@
 
 static u32 mrdump_ka_done;
 
-static unsigned long *mrdump_ka;
 static int *mrdump_ko;
-static unsigned long _mrdump_krb;
 static unsigned int _mrdump_kns;
 static u8 *mrdump_kn;
 static unsigned int *mrdump_km;
 static u8 *mrdump_ktt;
 static u16 *mrdump_kti;
+static u8 *mrdump_ksn;
 static unsigned long p_stext;
 static unsigned long p_etext;
 static unsigned long p_init_begin;
 
-#if IS_ENABLED(CONFIG_64BIT)
-#define KALLS_ALGN	8
-#else
-#define KALLS_ALGN	4
-#endif
-
-#if IS_ENABLED(CONFIG_KALLSYMS_BASE_RELATIVE)
 unsigned long aee_get_kns_addr(void);
 
 unsigned long aee_get_kn_off(void)
@@ -86,7 +78,6 @@ unsigned long aee_get_kti_off(void)
 
 	return (unsigned long)mrdump_kti - aee_get_kns_addr();
 }
-#endif
 
 unsigned long aee_get_ka_off(void)
 {
@@ -127,6 +118,7 @@ static void mrdump_ka_work_func(struct work_struct *work)
 		mrdump_ktt = (void *)(kinfo->_token_table_pa + kimage_voffset);
 		mrdump_kti = (void *)(kinfo->_token_index_pa + kimage_voffset);
 		mrdump_km = (void *)(kinfo->_markers_pa + kimage_voffset);
+		mrdump_ksn = (void *)(kinfo->_seqs_of_names_pa + kimage_voffset);
 		p_stext = __phys_to_kimg(kinfo->_stext_pa);
 		p_etext = __phys_to_kimg(kinfo->_etext_pa);
 		p_init_begin = __phys_to_kimg(kinfo->_sinittext_pa);
@@ -152,9 +144,14 @@ static unsigned int mrdump_checking_names(unsigned int off,
 	const u8 *tptr, *data;
 
 	data = mrdump_kn + off;
-	len = *data;
-	data++;
-	off += len + 1;
+	len = *data++;
+	off++;
+	/* Match the core kallsyms two-byte ULEB128 length encoding. */
+	if (len & 0x80) {
+		len = (len & 0x7f) | (*data++ << 7);
+		off++;
+	}
+	off += len;
 
 	while (len) {
 		tptr = mrdump_ktt + *(mrdump_kti + *data);
@@ -278,13 +275,17 @@ unsigned long aee_get_kns_addr(void)
 	if (!mrdump_kn)
 		return 0;
 
-	return (unsigned long)mrdump_kn - 8;
+	/* scripts/kallsyms.c emits a u32 count immediately before names. */
+	return (unsigned long)mrdump_kn - sizeof(u32);
 }
 
 unsigned long aee_get_kallsyms_mem_size(void)
 {
-	return (unsigned long)mrdump_ko - (unsigned long)mrdump_kn + 16 +
-		(3 + sizeof(int)) * _mrdump_kns;
+	if (!mrdump_ksn || !mrdump_kn)
+		return 0;
+
+	return (unsigned long)(mrdump_ksn + 3UL * _mrdump_kns) -
+		aee_get_kns_addr();
 }
 
 unsigned long aee_get_kti_addresses(void)

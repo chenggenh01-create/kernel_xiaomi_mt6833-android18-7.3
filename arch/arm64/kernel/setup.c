@@ -6,6 +6,7 @@
  * Copyright (C) 2012 ARM Ltd.
  */
 
+#include <asm/kaslr.h>
 #include <linux/acpi.h>
 #include <linux/export.h>
 #include <linux/kernel.h>
@@ -42,6 +43,7 @@
 #include <asm/cpufeature.h>
 #include <asm/cpu_ops.h>
 #include <asm/kasan.h>
+#include <asm/memory.h>
 #include <asm/numa.h>
 #include <asm/rsi.h>
 #include <asm/scs.h>
@@ -278,6 +280,12 @@ u64 cpu_logical_map(unsigned int cpu)
 	return __cpu_logical_map[cpu];
 }
 EXPORT_SYMBOL_GPL(cpu_logical_map);
+
+unsigned long arm64_get_kaslr_offset(void)
+{
+	return kaslr_offset();
+}
+EXPORT_SYMBOL_GPL(arm64_get_kaslr_offset);
 
 void __init __no_sanitize_address setup_arch(char **cmdline_p)
 {
