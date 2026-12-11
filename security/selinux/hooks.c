@@ -4512,6 +4512,11 @@ static int selinux_kernel_load_from_file(struct file *file, u32 requested)
 	u32 sid = current_sid();
 	int rc;
 
+	/* Old Android policies authorize firmware with normal file permissions. */
+	if (requested == SYSTEM__FIRMWARE_LOAD && sid == SECINITSID_KERNEL &&
+	    !security_policy_has_firmware_load())
+		return file ? file_has_perm(current_cred(), file, FILE__READ) : 0;
+
 	if (file == NULL)
 		return avc_has_perm(sid, sid, SECCLASS_SYSTEM, requested, NULL);
 

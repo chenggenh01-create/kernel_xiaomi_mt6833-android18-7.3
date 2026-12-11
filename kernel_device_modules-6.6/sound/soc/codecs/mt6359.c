@@ -5565,7 +5565,8 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
 
 static void mt6359_codec_remove(struct snd_soc_component *cmpnt)
 {
-	snd_soc_component_exit_regmap(cmpnt);
+	/* The parent PMIC owns this shared regmap. */
+	cmpnt->regmap = NULL;
 }
 
 static const struct snd_soc_component_driver mt6359_soc_component_driver = {
@@ -6703,15 +6704,21 @@ static int mt6359_parse_dt(struct mt6359_priv *priv)
 	ret = of_property_read_u32_array(np, "mediatek,mic-type",
 					 mic_type_mux, mux_num);
 	if (ret) {
-		dev_info(dev, "%s() failed to read mic-type, default DCC\n",
-			 __func__);
-		priv->mux_select[MUX_MIC_TYPE_0] = MIC_TYPE_MUX_DCC;
-		priv->mux_select[MUX_MIC_TYPE_1] = MIC_TYPE_MUX_DCC;
-		priv->mux_select[MUX_MIC_TYPE_2] = MIC_TYPE_MUX_DCC;
+		/* Older MT6359P device trees use one property per mic. */
+		for (i = MUX_MIC_TYPE_0; i <= MUX_MIC_TYPE_2; ++i) {
+			char prop_name[sizeof("mediatek,mic-type-0")];
+
+			snprintf(prop_name, sizeof(prop_name),
+				 "mediatek,mic-type-%d", i);
+			ret = of_property_read_u32(np, prop_name, &mic_type_mux[i]);
+			if (ret)
+				mic_type_mux[i] = MIC_TYPE_MUX_DCC;
+		}
 	} else {
-		for (i = MUX_MIC_TYPE_0; i <= MUX_MIC_TYPE_2; ++i)
-			priv->mux_select[i] = mic_type_mux[i];
+		dev_dbg(dev, "using mic-type array");
 	}
+	for (i = MUX_MIC_TYPE_0; i <= MUX_MIC_TYPE_2; ++i)
+		priv->mux_select[i] = mic_type_mux[i];
 
 	ret = of_property_read_bool(dev->of_node, "vow_dmic_lp");
 	if (ret) {

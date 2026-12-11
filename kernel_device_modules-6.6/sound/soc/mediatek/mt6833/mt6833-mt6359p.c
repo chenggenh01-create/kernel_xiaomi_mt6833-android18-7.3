@@ -346,9 +346,17 @@ static int mt6833_mt6359_init(struct snd_soc_pcm_runtime *rtd)
 	/* disable ext amp connection */
 	snd_soc_dapm_disable_pin(dapm, EXT_SPK_AMP_W_NAME);
 #if IS_ENABLED(CONFIG_SND_SOC_MT6359P_ACCDET)
-	mt6359p_accdet_init(codec_component, rtd->card);
-#endif
+	return mt6359p_accdet_init(codec_component, rtd->card);
+#else
 	return 0;
+#endif
+}
+
+static void mt6833_mt6359_exit(struct snd_soc_pcm_runtime *rtd)
+{
+#if IS_ENABLED(CONFIG_SND_SOC_MT6359P_ACCDET)
+	mt6359p_accdet_exit(rtd->card);
+#endif
 }
 
 static int mt6833_i2s_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
@@ -951,6 +959,7 @@ static struct snd_soc_dai_link mt6833_mt6359_dai_links[] = {
 
 		.ignore_suspend = 1,
 		.init = mt6833_mt6359_init,
+		.exit = mt6833_mt6359_exit,
 		SND_SOC_DAILINK_REG(adda),
 	},
 	{

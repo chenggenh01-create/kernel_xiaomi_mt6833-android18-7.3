@@ -10,7 +10,6 @@
 #include <linux/of_device.h>
 #include <linux/of_address.h>
 #include <linux/input.h>
-#include <linux/kthread.h>
 #include <linux/io.h>
 #include <linux/sched/clock.h>
 #include <linux/workqueue.h>
@@ -104,6 +103,7 @@ struct mt63xx_accdet_data {
 	u32 gpioirq;
 	u32 accdet_eint_type;
 	/* when MICBIAS_DISABLE_TIMER timeout, queue work: dis_micbias_work */
+	struct work_struct debug_work;
 	struct work_struct delay_init_work;
 	struct workqueue_struct *delay_init_workqueue;
 	struct work_struct dis_micbias_work;
@@ -120,8 +120,17 @@ struct mt63xx_accdet_data {
 	u32 moisture_vdd_offset;
 	u32 moisture_offset;
 	u32 moisture_eint_offset;
+	unsigned int requested_irqs;
+	unsigned int attributes;
+	bool timers_initialized;
+	bool chrdev_registered;
+	bool stopping;
+	bool released;
 };
 static struct mt63xx_accdet_data *accdet;
+static DEFINE_MUTEX(accdet_lock);
+static DEFINE_MUTEX(accdet_jack_lock);
+static bool accdet_ready;
 
 static struct head_dts_data accdet_dts;
 struct pwm_deb_settings *cust_pwm_deb;
@@ -167,7 +176,6 @@ static bool dis_micbias_done;
 static char accdet_log_buf[1280];
 static bool debug_thread_en;
 static bool dump_reg;
-static struct task_struct *thread;
 
 static u32 button_press_debounce = 0x400;
 static u32 button_press_debounce_01 = 0x800;
@@ -466,17 +474,14 @@ static void cat_register(char *buf)
 		pr_notice("sprintf failed\n");
 }
 
-static int dbug_thread(void *unused)
+static void accdet_debug_work(struct work_struct *work)
 {
 	dump_register();
-
-	return 0;
 }
 
 static ssize_t start_debug_store(struct device_driver *ddri,
 	const char *buf, size_t count)
 {
-	int error = 0;
 	int ret = 0;
 
 	if (strlen(buf) < 1) {
@@ -493,13 +498,7 @@ static ssize_t start_debug_store(struct device_driver *ddri,
 
 	if (ret) {
 		debug_thread_en = true;
-		thread = kthread_run(dbug_thread, 0, "ACCDET");
-		if (IS_ERR(thread)) {
-			error = PTR_ERR(thread);
-			pr_notice("%s() create thread failed,err:%d\n",
-				__func__, error);
-		} else
-			pr_info("%s() start debug thread!\n", __func__);
+		queue_work(accdet->delay_init_workqueue, &accdet->debug_work);
 	} else {
 		debug_thread_en = false;
 		pr_info("%s() stop debug thread!\n", __func__);
@@ -654,10 +653,11 @@ static int accdet_create_attr(struct device_driver *driver)
 		if (err) {
 			pr_notice("%s() driver_create_file %s err:%d\n",
 			__func__, accdet_attr_list[idx]->attr.name, err);
-			break;
+			return err;
 		}
+		accdet->attributes++;
 	}
-	return err;
+	return 0;
 }
 
 /* get plug-in Resister for audio call */
@@ -668,6 +668,11 @@ int accdet_read_audio_res(unsigned int res_value)
 	if (res_value < 5000)
 		return RET_LT_5K;
 
+	mutex_lock(&accdet_lock);
+	if (!accdet_ready) {
+		mutex_unlock(&accdet_lock);
+		return -ENODEV;
+	}
 	mutex_lock(&accdet->res_lock);
 	if (accdet->eint_sync_flag) {
 		accdet->cable_type = LINE_OUT_DEVICE;
@@ -676,6 +681,7 @@ int accdet_read_audio_res(unsigned int res_value)
 		pr_info("%s() update state:%d\n", __func__, accdet->cable_type);
 	}
 	mutex_unlock(&accdet->res_lock);
+	mutex_unlock(&accdet_lock);
 
 	return RET_GT_5K;
 }
@@ -877,6 +883,23 @@ static u32 key_check(u32 v)
 	return NO_KEY;
 }
 
+static void accdet_jack_report(int status, int mask)
+{
+	mutex_lock(&accdet_jack_lock);
+	snd_soc_jack_report(&accdet->jack, status, mask);
+	mutex_unlock(&accdet_jack_lock);
+}
+
+static void accdet_jack_free(struct snd_jack *jack)
+{
+	mutex_lock(&accdet_jack_lock);
+	if (accdet && accdet->jack.jack == jack) {
+		accdet->jack.jack = NULL;
+		accdet->jack.card = NULL;
+	}
+	mutex_unlock(&accdet_jack_lock);
+}
+
 static void send_key_event(u32 keycode, u32 flag)
 {
 	int report = 0;
@@ -885,25 +908,25 @@ static void send_key_event(u32 keycode, u32 flag)
 	case DW_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_1;
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_jack_report(report,
 				SND_JACK_BTN_1);
 		break;
 	case UP_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_2;
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_jack_report(report,
 				SND_JACK_BTN_2);
 		break;
 	case MD_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_0;
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_jack_report(report,
 				SND_JACK_BTN_0);
 		break;
 	case AS_KEY:
 		if (flag != 0)
 			report = SND_JACK_BTN_3;
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_jack_report(report,
 				SND_JACK_BTN_3);
 		break;
 	}
@@ -925,7 +948,7 @@ static void send_status_event(u32 cable_type, u32 status)
 			report = SND_JACK_HEADPHONE;
 		else
 			report = 0;
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_jack_report(report,
 				SND_JACK_HEADPHONE);
 		/* when plug 4-pole out, if both AB=3 AB=0 happen,3-pole plug
 		 * in will be incorrectly reported, then 3-pole plug-out is
@@ -934,7 +957,7 @@ static void send_status_event(u32 cable_type, u32 status)
 		 */
 		if (status == 0) {
 			report = 0;
-			snd_soc_jack_report(&accdet->jack, report,
+			accdet_jack_report(report,
 					SND_JACK_MICROPHONE);
 		}
 		pr_info("accdet HEADPHONE(3-pole) %s\n",
@@ -946,7 +969,7 @@ static void send_status_event(u32 cable_type, u32 status)
 		 */
 		if (status == 0) {
 			report = 0;
-			snd_soc_jack_report(&accdet->jack, report,
+			accdet_jack_report(report,
 					SND_JACK_HEADPHONE);
 		}
 		if (status)
@@ -954,7 +977,7 @@ static void send_status_event(u32 cable_type, u32 status)
 		else
 			report = 0;
 
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_jack_report(report,
 				SND_JACK_MICROPHONE);
 		pr_info("accdet MICROPHONE(4-pole) %s\n",
 			status ? "PlugIn" : "PlugOut");
@@ -965,7 +988,7 @@ static void send_status_event(u32 cable_type, u32 status)
 		else
 			report = 0;
 
-		snd_soc_jack_report(&accdet->jack, report,
+		accdet_jack_report(report,
 				SND_JACK_LINEOUT);
 		pr_info("accdet LineOut %s\n",
 			status ? "PlugIn" : "PlugOut");
@@ -1758,7 +1781,8 @@ static void eint_work_callback(struct work_struct *work)
 			recover_moisture_setting(accdet->eint_id);
 		else
 			recover_eint_setting(accdet->eint_id);
-	} else if (HAS_CAP(accdet->data->caps, ACCDET_AP_GPIO_EINT))
+	} else if (HAS_CAP(accdet->data->caps, ACCDET_AP_GPIO_EINT) &&
+		   !READ_ONCE(accdet->stopping))
 		enable_irq(accdet->gpioirq);
 }
 
@@ -2234,6 +2258,10 @@ void accdet_irq_handle(void)
 
 static irqreturn_t mtk_accdet_irq_handler_thread(int irq, void *data)
 {
+	struct mt63xx_accdet_data *priv = data;
+
+	if (READ_ONCE(priv->stopping))
+		return IRQ_HANDLED;
 	accdet_irq_handle();
 
 	return IRQ_HANDLED;
@@ -2241,7 +2269,11 @@ static irqreturn_t mtk_accdet_irq_handler_thread(int irq, void *data)
 
 static irqreturn_t ex_eint_handler(int irq, void *data)
 {
+	struct mt63xx_accdet_data *priv = data;
 	int ret = 0;
+
+	if (READ_ONCE(priv->stopping))
+		return IRQ_HANDLED;
 
 	if (accdet->cur_eint_state == EINT_PLUG_IN) {
 		/* To trigger EINT when the headset was plugged in
@@ -2328,9 +2360,10 @@ static inline int ext_eint_setup(struct platform_device *platform_device)
 
 	accdet->accdet_eint_type = ints[1];
 	ret = request_irq(accdet->gpioirq, ex_eint_handler, IRQF_TRIGGER_NONE,
-		"accdet-eint", NULL);
+		"accdet-eint", accdet);
 	if (ret)
 		return ret;
+	accdet->requested_irqs |= BIT(3);
 
 	return 0;
 }
@@ -2969,6 +3002,9 @@ static inline void accdet_init(void)
 /* late init for DC trim, and this API  Will be called by audio */
 void accdet_late_init(unsigned long data)
 {
+	mutex_lock(&accdet_lock);
+	if (!accdet_ready)
+		goto out;
 	pr_info("%s()  now init accdet!\n", __func__);
 	if (atomic_cmpxchg(&accdet_first, 1, 0)) {
 		timer_delete_sync(&accdet_init_timer);
@@ -2977,6 +3013,8 @@ void accdet_late_init(unsigned long data)
 		accdet_init_once();
 	} else
 		pr_info("%s inited dts fail\n", __func__);
+out:
+	mutex_unlock(&accdet_lock);
 }
 EXPORT_SYMBOL(accdet_late_init);
 
@@ -3057,11 +3095,85 @@ static void delay_init_timerhandler(struct timer_list *t)
 		pr_notice("Error: %s (%d)\n", __func__, ret);
 }
 
+static void accdet_release(void *data)
+{
+	struct mt63xx_accdet_data *priv = data;
+	int irqs[] = { priv->accdet_irq, priv->accdet_eint0,
+		       priv->accdet_eint1, priv->gpioirq };
+	int i;
+
+	mutex_lock(&accdet_lock);
+	if (priv->released) {
+		mutex_unlock(&accdet_lock);
+		return;
+	}
+	priv->released = true;
+	if (accdet == priv) {
+		accdet_ready = false;
+		WRITE_ONCE(priv->stopping, true);
+	}
+	mutex_unlock(&accdet_lock);
+
+	while (priv->attributes)
+		driver_remove_file(&accdet_driver.driver,
+			accdet_attr_list[--priv->attributes]);
+	for (i = 0; i < ARRAY_SIZE(irqs); i++)
+		if (priv->requested_irqs & BIT(i))
+			disable_irq(irqs[i]);
+	if (priv->timers_initialized) {
+		timer_shutdown_sync(&accdet_init_timer);
+		timer_shutdown_sync(&micbias_timer);
+	}
+	if (priv->delay_init_workqueue)
+		flush_workqueue(priv->delay_init_workqueue);
+	if (priv->eint_workqueue)
+		flush_workqueue(priv->eint_workqueue);
+	if (priv->accdet_workqueue)
+		flush_workqueue(priv->accdet_workqueue);
+	if (priv->dis_micbias_workqueue)
+		flush_workqueue(priv->dis_micbias_workqueue);
+	for (i = 0; i < ARRAY_SIZE(irqs); i++)
+		if (priv->requested_irqs & BIT(i))
+			free_irq(irqs[i], priv);
+	if (priv->eint_workqueue)
+		destroy_workqueue(priv->eint_workqueue);
+	if (priv->dis_micbias_workqueue)
+		destroy_workqueue(priv->dis_micbias_workqueue);
+	if (priv->accdet_workqueue)
+		destroy_workqueue(priv->accdet_workqueue);
+	if (priv->delay_init_workqueue)
+		destroy_workqueue(priv->delay_init_workqueue);
+	if (priv->accdet_class)
+		class_destroy(priv->accdet_class);
+	if (priv->chrdev_registered)
+		unregister_chrdev_region(priv->accdet_devno, 1);
+	wakeup_source_unregister(priv->timer_lock);
+	wakeup_source_unregister(priv->wake_lock);
+	mutex_lock(&accdet_lock);
+	mutex_lock(&accdet_jack_lock);
+	if (accdet == priv)
+		accdet = NULL;
+	mutex_unlock(&accdet_jack_lock);
+	mutex_unlock(&accdet_lock);
+}
+
+/* Quiesce callbacks before devres unregisters the component/card. */
+static void accdet_remove(struct platform_device *pdev)
+{
+	accdet_release(platform_get_drvdata(pdev));
+}
+
 int mt6359p_accdet_init(struct snd_soc_component *component,
 			struct snd_soc_card *card)
 {
 	int ret;
 
+	mutex_lock(&accdet_lock);
+	if (!accdet_ready) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	mutex_lock(&accdet_jack_lock);
 	/* Enable Headset and 4 Buttons Jack detection */
 	ret = snd_soc_card_jack_new(card,
 				    "Headset Jack",
@@ -3071,8 +3183,9 @@ int mt6359p_accdet_init(struct snd_soc_component *component,
 				    &accdet->jack);
 	if (ret) {
 		pr_err("Property 'mediatek,soc-accdet' missing/invalid\n");
-		return ret;
+		goto out_jack;
 	}
+	accdet->jack.jack->private_free = accdet_jack_free;
 
 	accdet->jack.jack->input_dev->id.bustype = BUS_HOST;
 	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_0, KEY_PLAYPAUSE);
@@ -3080,89 +3193,97 @@ int mt6359p_accdet_init(struct snd_soc_component *component,
 	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_2, KEY_VOLUMEUP);
 	snd_jack_set_key(accdet->jack.jack, SND_JACK_BTN_3, KEY_VOICECOMMAND);
 
-	snd_soc_component_set_jack(component, &accdet->jack, NULL);
-
+	ret = snd_soc_component_set_jack(component, &accdet->jack, NULL);
+	/* The codec does not implement set_jack; ACCDET reports directly. */
+	if (ret == -ENOTSUPP)
+		ret = 0;
+out_jack:
+	mutex_unlock(&accdet_jack_lock);
+out:
+	mutex_unlock(&accdet_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mt6359p_accdet_init);
 
+/* Called by the DAI link before ALSA frees jack controls. */
+void mt6359p_accdet_exit(struct snd_soc_card *card)
+{
+	mutex_lock(&accdet_lock);
+	mutex_lock(&accdet_jack_lock);
+	if (accdet && accdet->jack.card == card) {
+		accdet->jack.jack = NULL;
+		accdet->jack.card = NULL;
+	}
+	mutex_unlock(&accdet_jack_lock);
+	mutex_unlock(&accdet_lock);
+}
+EXPORT_SYMBOL_GPL(mt6359p_accdet_exit);
+
 static int accdet_probe(struct platform_device *pdev)
 {
-	int ret = 0;
-	struct resource *res;
+	struct mt63xx_accdet_data *priv;
 	struct mt6397_chip *mt6397_chip = dev_get_drvdata(pdev->dev.parent);
-	const struct of_device_id *of_id =
-				of_match_device(accdet_of_match, &pdev->dev);
-	if (!of_id) {
-		dev_dbg(&pdev->dev, "Error: No device match found\n");
+	const struct of_device_id *of_id;
+	int ret;
+
+	of_id = of_match_device(accdet_of_match, &pdev->dev);
+	if (!of_id || !of_id->data)
 		return -ENODEV;
-	}
-
-	accdet = devm_kzalloc(&pdev->dev, sizeof(*accdet), GFP_KERNEL);
-	if (!accdet)
+	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
 		return -ENOMEM;
+	priv->data = (struct accdet_priv *)of_id->data;
+	priv->pdev = pdev;
+	priv->dev = &pdev->dev;
+	priv->regmap = mt6397_chip->regmap;
+	priv->accdet_auxadc = devm_iio_channel_get(&pdev->dev, "pmic_accdet");
+	if (IS_ERR(priv->accdet_auxadc))
+		return dev_err_probe(&pdev->dev, PTR_ERR(priv->accdet_auxadc),
+				     "failed to get ACCDET ADC\n");
+	priv->accdet_efuse = devm_nvmem_device_get(&pdev->dev,
+					       "mt63xx-accdet-efuse");
+	if (IS_ERR(priv->accdet_efuse))
+		return dev_err_probe(&pdev->dev, PTR_ERR(priv->accdet_efuse),
+				     "failed to get ACCDET efuse\n");
 
-	accdet->data = (struct accdet_priv *)of_id->data;
-	accdet->pdev = pdev;
-
-	INIT_LIST_HEAD(&(accdet->jack.pins));
-
-	/* parse dts attributes */
+	mutex_lock(&accdet_lock);
+	if (accdet) {
+		mutex_unlock(&accdet_lock);
+		return -EBUSY;
+	}
+	accdet = priv;
+	accdet_ready = false;
+	mutex_unlock(&accdet_lock);
+	ret = devm_add_action_or_reset(&pdev->dev, accdet_release, priv);
+	if (ret)
+		return ret;
+	mutex_init(&priv->res_lock);
+	INIT_LIST_HEAD(&priv->jack.pins);
+	INIT_WORK(&priv->debug_work, accdet_debug_work);
+	INIT_WORK(&priv->delay_init_work, delay_init_work_callback);
+	INIT_WORK(&priv->accdet_work, accdet_work_callback);
+	INIT_WORK(&priv->dis_micbias_work, dis_micbias_work_callback);
+	INIT_WORK(&priv->eint_work, eint_work_callback);
+	timer_setup(&micbias_timer, dis_micbias_timerhandler, 0);
+	timer_setup(&accdet_init_timer, delay_init_timerhandler, 0);
+	priv->timers_initialized = true;
 	ret = accdet_get_dts_data();
-
-	if (ret) {
-		dev_dbg(&pdev->dev, "Error: Get dts data failed (%d)\n",
-				ret);
+	if (ret)
 		return ret;
-	}
-	/* init lock */
-	accdet->wake_lock = wakeup_source_register(NULL, "accdet_wake_lock");
-	if (!accdet->wake_lock)
+	priv->wake_lock = wakeup_source_register(NULL, "accdet_wake_lock");
+	if (!priv->wake_lock)
 		return -ENOMEM;
-	accdet->timer_lock = wakeup_source_register(NULL, "accdet_timer_lock");
-	if (!accdet->timer_lock)
+	priv->timer_lock = wakeup_source_register(NULL, "accdet_timer_lock");
+	if (!priv->timer_lock)
 		return -ENOMEM;
-	mutex_init(&accdet->res_lock);
-
-	platform_set_drvdata(pdev, accdet);
-	/* Important. must to register */
-	ret = devm_snd_soc_register_component(&pdev->dev, &accdet_soc_driver,
-			NULL, 0);
-
-	if (ret) {
-		dev_err(&pdev->dev,
-			"Property 'mediatek,soc-accdet' missing/invalid\n");
-		return ret;
-	}
-
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	accdet->regmap = mt6397_chip->regmap;
-	accdet->dev = &pdev->dev;
-
-	/* get pmic auxadc iio channel handler */
-	accdet->accdet_auxadc = devm_iio_channel_get(&pdev->dev,
-			"pmic_accdet");
-	ret = PTR_ERR_OR_ZERO(accdet->accdet_auxadc);
-	if (ret) {
-		if (ret != -EPROBE_DEFER)
-			dev_dbg(&pdev->dev, "Error: Get iio ch failed (%d)\n",
-				ret);
-		return ret;
-	}
-
-	/* get pmic efuse handler */
-	accdet->accdet_efuse = devm_nvmem_device_get(&pdev->dev,
-			"mt63xx-accdet-efuse");
-	ret = PTR_ERR_OR_ZERO(accdet->accdet_efuse);
-	if (ret) {
-		if (ret != -EPROBE_DEFER)
-			dev_dbg(&pdev->dev, "Error: Get efuse failed (%d)\n",
-				ret);
-		return ret;
-	}
-
+	priv->delay_init_workqueue = create_singlethread_workqueue("delay_init");
+	priv->accdet_workqueue = create_singlethread_workqueue("accdet");
+	priv->dis_micbias_workqueue = create_singlethread_workqueue("dismicQueue");
+	priv->eint_workqueue = create_singlethread_workqueue("accdet_eint");
+	if (!priv->delay_init_workqueue || !priv->accdet_workqueue ||
+	    !priv->dis_micbias_workqueue || !priv->eint_workqueue)
+		return -ENOMEM;
 	accdet_get_efuse();
-
 	/* register pmic interrupt */
 	accdet->accdet_irq = platform_get_irq(pdev, 0);
 	if (accdet->accdet_irq < 0) {
@@ -3171,7 +3292,7 @@ static int accdet_probe(struct platform_device *pdev)
 			accdet->accdet_irq);
 		return accdet->accdet_irq;
 	}
-	ret = devm_request_threaded_irq(&pdev->dev, accdet->accdet_irq,
+	ret = request_threaded_irq(accdet->accdet_irq,
 				NULL, mtk_accdet_irq_handler_thread,
 				IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
 				"ACCDET_IRQ", accdet);
@@ -3181,6 +3302,7 @@ static int accdet_probe(struct platform_device *pdev)
 			accdet->accdet_irq, ret);
 		return ret;
 	}
+	accdet->requested_irqs |= BIT(0);
 
 	if (HAS_CAP(accdet->data->caps, ACCDET_PMIC_EINT0)) {
 		accdet->accdet_eint0 = platform_get_irq(pdev, 1);
@@ -3190,7 +3312,7 @@ static int accdet_probe(struct platform_device *pdev)
 				accdet->accdet_eint0);
 			return accdet->accdet_eint0;
 		}
-		ret = devm_request_threaded_irq(&pdev->dev,
+		ret = request_threaded_irq(
 				accdet->accdet_eint0,
 				NULL, mtk_accdet_irq_handler_thread,
 				IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
@@ -3201,6 +3323,7 @@ static int accdet_probe(struct platform_device *pdev)
 				ret);
 			return ret;
 		}
+		accdet->requested_irqs |= BIT(1);
 	} else if (HAS_CAP(accdet->data->caps, ACCDET_PMIC_EINT1)) {
 		accdet->accdet_eint1 = platform_get_irq(pdev, 2);
 		if (accdet->accdet_eint1 < 0) {
@@ -3209,7 +3332,7 @@ static int accdet_probe(struct platform_device *pdev)
 				accdet->accdet_eint1);
 			return accdet->accdet_eint1;
 		}
-		ret = devm_request_threaded_irq(&pdev->dev,
+		ret = request_threaded_irq(
 					accdet->accdet_eint1,
 					NULL, mtk_accdet_irq_handler_thread,
 					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
@@ -3220,6 +3343,7 @@ static int accdet_probe(struct platform_device *pdev)
 				ret);
 			return ret;
 		}
+		accdet->requested_irqs |= BIT(2);
 	} else if (HAS_CAP(accdet->data->caps, ACCDET_PMIC_BI_EINT)) {
 		accdet->accdet_eint0 = platform_get_irq(pdev, 1);
 		if (accdet->accdet_eint0 < 0) {
@@ -3228,7 +3352,7 @@ static int accdet_probe(struct platform_device *pdev)
 				accdet->accdet_eint0);
 			return accdet->accdet_eint0;
 		}
-		ret = devm_request_threaded_irq(&pdev->dev,
+		ret = request_threaded_irq(
 				accdet->accdet_eint0,
 				NULL, mtk_accdet_irq_handler_thread,
 				IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
@@ -3239,6 +3363,7 @@ static int accdet_probe(struct platform_device *pdev)
 				ret);
 			return ret;
 		}
+		accdet->requested_irqs |= BIT(1);
 		accdet->accdet_eint1 = platform_get_irq(pdev, 2);
 		if (accdet->accdet_eint1 < 0) {
 			dev_dbg(&pdev->dev,
@@ -3246,7 +3371,7 @@ static int accdet_probe(struct platform_device *pdev)
 				accdet->accdet_eint1);
 			return accdet->accdet_eint1;
 		}
-		ret = devm_request_threaded_irq(&pdev->dev,
+		ret = request_threaded_irq(
 					accdet->accdet_eint1,
 					NULL, mtk_accdet_irq_handler_thread,
 					IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
@@ -3257,103 +3382,41 @@ static int accdet_probe(struct platform_device *pdev)
 				ret);
 			return ret;
 		}
+		accdet->requested_irqs |= BIT(2);
 	}
 
-	/* register char device number, Create normal device for auido use */
-	ret = alloc_chrdev_region(&accdet->accdet_devno, 0, 1, ACCDET_DEVNAME);
-	if (ret)
-		goto err_chrdevregion;
-
-	/* create class in sysfs, "sys/class/", so udev in userspace can create
-	 * device node, when device_create is called
-	 */
-	accdet->accdet_class = class_create(ACCDET_DEVNAME);
-	if (!accdet->accdet_class) {
-		dev_dbg(&pdev->dev,
-			"Error: Create class failed (%d)\n", ret);
-		ret = -1;
-	}
-
-	/* setup timer */
-	timer_setup(&micbias_timer, dis_micbias_timerhandler, 0);
-	micbias_timer.expires = jiffies + MICBIAS_DISABLE_TIMER;
-	timer_setup(&accdet_init_timer, delay_init_timerhandler, 0);
-	accdet_init_timer.expires = jiffies + ACCDET_INIT_WAIT_TIMER;
-
-	/* Create workqueue */
-	accdet->delay_init_workqueue =
-		create_singlethread_workqueue("delay_init");
-	INIT_WORK(&accdet->delay_init_work, delay_init_work_callback);
-	if (!accdet->delay_init_workqueue) {
-		dev_dbg(&pdev->dev, "Error: Create dinit workqueue failed\n");
-		ret = -1;
-		goto err_device_create;
-	}
-	accdet->accdet_workqueue = create_singlethread_workqueue("accdet");
-	INIT_WORK(&accdet->accdet_work, accdet_work_callback);
-	if (!accdet->accdet_workqueue) {
-		dev_dbg(&pdev->dev, "Error: Create accdet workqueue failed\n");
-		ret = -1;
-		goto err_device_create;
-	}
-
-	accdet->dis_micbias_workqueue =
-		create_singlethread_workqueue("dismicQueue");
-	INIT_WORK(&accdet->dis_micbias_work, dis_micbias_work_callback);
-	if (!accdet->dis_micbias_workqueue) {
-		dev_dbg(&pdev->dev, "Error: Create dismic workqueue failed\n");
-		ret = -1;
-		goto err;
-	}
-	accdet->eint_workqueue = create_singlethread_workqueue("accdet_eint");
-	INIT_WORK(&accdet->eint_work, eint_work_callback);
-	if (!accdet->eint_workqueue) {
-		dev_dbg(&pdev->dev, "Error: Create eint workqueue failed\n");
-		ret = -1;
-		goto err_create_workqueue;
-	}
-	if (HAS_CAP(accdet->data->caps, ACCDET_AP_GPIO_EINT)) {
-		accdet->accdet_eint_type = IRQ_TYPE_LEVEL_LOW;
+	if (HAS_CAP(priv->data->caps, ACCDET_AP_GPIO_EINT)) {
+		priv->accdet_eint_type = IRQ_TYPE_LEVEL_LOW;
 		ret = ext_eint_setup(pdev);
 		if (ret)
-			destroy_workqueue(accdet->eint_workqueue);
+			return ret;
 	}
-
+	ret = alloc_chrdev_region(&priv->accdet_devno, 0, 1, ACCDET_DEVNAME);
+	if (ret)
+		return ret;
+	priv->chrdev_registered = true;
+	priv->accdet_class = class_create(ACCDET_DEVNAME);
+	if (IS_ERR(priv->accdet_class)) {
+		ret = PTR_ERR(priv->accdet_class);
+		priv->accdet_class = NULL;
+		return ret;
+	}
 	ret = accdet_create_attr(&accdet_driver.driver);
-	if (ret) {
-		pr_notice("%s create_attr fail, ret = %d\n", __func__, ret);
-		goto err_create_workqueue;
-	}
+	if (ret)
+		return ret;
+	platform_set_drvdata(pdev, priv);
 	atomic_set(&accdet_first, 1);
-	mod_timer(&accdet_init_timer, (jiffies + ACCDET_INIT_WAIT_TIMER));
+	mod_timer(&accdet_init_timer, jiffies + ACCDET_INIT_WAIT_TIMER);
+	mutex_lock(&accdet_lock);
+	accdet_ready = true;
+	mutex_unlock(&accdet_lock);
 
-	// Mark variables as used to prevent warnings
-	(void)res;
-
-	return 0;
-
-err_create_workqueue:
-	destroy_workqueue(accdet->dis_micbias_workqueue);
-err:
-	destroy_workqueue(accdet->accdet_workqueue);
-	destroy_workqueue(accdet->delay_init_workqueue);
-err_device_create:
-	class_destroy(accdet->accdet_class);
-err_chrdevregion:
-	pr_notice("%s error. now exit.!\n", __func__);
+	/* Registration can bind the card and call back into ACCDET init. */
+	ret = devm_snd_soc_register_component(&pdev->dev, &accdet_soc_driver,
+					    NULL, 0);
+	if (ret)
+		accdet_release(priv);
 	return ret;
-}
-
-static void accdet_remove(struct platform_device *pdev)
-{
-	destroy_workqueue(accdet->eint_workqueue);
-	destroy_workqueue(accdet->dis_micbias_workqueue);
-	destroy_workqueue(accdet->accdet_workqueue);
-	destroy_workqueue(accdet->delay_init_workqueue);
-	class_destroy(accdet->accdet_class);
-	unregister_chrdev_region(accdet->accdet_devno, 1);
-	devm_kfree(&pdev->dev, accdet);
-	return;
 }
 
 static long mt_accdet_unlocked_ioctl(struct file *file, unsigned int cmd,

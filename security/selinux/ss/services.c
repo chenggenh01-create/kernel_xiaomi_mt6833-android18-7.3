@@ -3459,6 +3459,31 @@ int security_get_reject_unknown(void)
 	return value;
 }
 
+/*
+ * Query the loaded policy, not a cached global: a reload can introduce the
+ * firmware_load permission.  Before initialization, or without the system
+ * class, keep the normal AVC path rather than enabling compatibility.
+ */
+bool security_policy_has_firmware_load(void)
+{
+	struct selinux_policy *policy;
+	u16 tclass;
+	bool has_perm = true;
+
+	rcu_read_lock();
+	if (!selinux_initialized())
+		goto out;
+
+	policy = rcu_dereference(selinux_state.policy);
+	tclass = string_to_security_class(&policy->policydb, "system");
+	if (tclass)
+		has_perm = !!string_to_av_perm(&policy->policydb, tclass,
+					     "firmware_load");
+out:
+	rcu_read_unlock();
+	return has_perm;
+}
+
 int security_get_allow_unknown(void)
 {
 	struct selinux_policy *policy;

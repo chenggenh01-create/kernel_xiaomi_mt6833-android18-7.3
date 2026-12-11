@@ -342,6 +342,7 @@ int security_get_permissions(struct selinux_policy *policy, const char *class,
 			     char ***perms, u32 *nperms);
 int security_get_reject_unknown(void);
 int security_get_allow_unknown(void);
+bool security_policy_has_firmware_load(void);
 
 #define SECURITY_FS_USE_XATTR	 1 /* use xattr */
 #define SECURITY_FS_USE_TRANS	 2 /* use transition SIDs, e.g. devpts/tmpfs */
