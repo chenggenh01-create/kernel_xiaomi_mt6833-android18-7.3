@@ -63,11 +63,16 @@ def main():
     try:
         modules = select_modules(args.kernel_out, args.manifest)
         release = (args.kernel_out / "include/config/kernel.release").read_text().strip()
+        reference_vermagic = None
         for module in modules:
             vermagic = subprocess.check_output(
-                ["modinfo", "-F", "vermagic", str(module)], text=True).split()
-            if not vermagic or vermagic[0] != release:
+                ["modinfo", "-F", "vermagic", str(module)], text=True).rstrip("\n")
+            if not vermagic.startswith(release + " "):
                 raise ValueError(f"{module}: vermagic does not match {release}")
+            if reference_vermagic is None:
+                reference_vermagic = vermagic
+            elif vermagic != reference_vermagic:
+                raise ValueError(f"{module}: vermagic differs from other Camellia modules")
         if args.stage:
             args.stage.mkdir(parents=True, exist_ok=True)
             for module in modules:

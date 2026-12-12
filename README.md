@@ -4,7 +4,13 @@
   <img src="camellia/assets/astracore-kernel.jpg" width="420" alt="AstraCore Kernel · ChenXingHai">
 </p>
 
-ChenXingHai 的小米 Camellia（MT6833）Android 内核。此分支基于 Android Common Kernel 7.3，采用 4 KiB 页。
+ChenXingHai 的小米 Camellia（MT6833）Android 内核。此分支基于 Android Common Kernel 7.3。
+
+## 内核版本与 root 授权
+
+Camellia 配置的内核版本为 `7.3.0-Astra Core`（4 KiB 页），内置 SukiSU Nova v3.0.0。通过官方 arm64 Manager（`com.sukisu.nova`）按应用管理 root 权限。板级配置关闭 KPM，保留 Manager 签名校验。驱动源码及对应的 UAPI 已随仓库提供。[上游固定版本](https://github.com/SukiSU-Nova/SukiSU-Nova/tree/c60f21b9e00e35e898f8d21e0612465b76b9beec) · [官方 Manager 下载](https://github.com/SukiSU-Nova/SukiSU-Nova/releases/tag/v3.0.0)
+
+驱动沿用上游的功能默认值，其中挂载隐藏和 AVC 审计日志伪装的开关默认为开。本版本已完成 ARM64 内核和模块编译，真机 Manager 授权仍待验证。
 
 ## 构建
 

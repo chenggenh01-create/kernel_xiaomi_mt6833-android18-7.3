@@ -1,7 +1,9 @@
 #!/bin/bash
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="$ROOT/out"; K="$ROOT"; DM="$ROOT/kernel_device_modules-6.6"
+OUT="${OUT:-$ROOT/out}"
+[[ "$OUT" == /* ]] || OUT="$PWD/$OUT"
+K="$ROOT"; DM="$ROOT/kernel_device_modules-6.6"
 TC="${CLANG_BIN:?set CLANG_BIN (see build.sh)}"
 MKBOOTIMG="${MKBOOTIMG:-$(command -v mkbootimg)}"
 UNPACK="${UNPACK_BOOTIMG:-$(dirname "$MKBOOTIMG")/unpack_bootimg}"
